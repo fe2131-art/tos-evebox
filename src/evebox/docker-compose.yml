@@ -1,0 +1,191 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # EveBox Suricata EVE event viewer,
+    # packaged unmodified from the
+    # upstream author's jasonish/evebox
+    # Docker Hub image, pinned to the
+    # 0.32.0 tag for amd64 and arm64
+    # (verified from the Docker Hub
+    # API), not latest. EveBox is MIT
+    # licensed (see
+    # upstream-LICENSE.txt) and the
+    # EveBox and Suricata names are
+    # trademarks of their owners (see
+    # the .lang, disclosed in all 26
+    # languages). One container, one
+    # published port, no external
+    # database: the embedded SQLite
+    # datastore is selected, so no
+    # Elasticsearch is used or needed.
+    # Input requirement, disclosed: this
+    # app does not run Suricata itself.
+    # Put a Suricata eve.json file in
+    # data/input in the app data folder
+    # (an empty one is created on first
+    # start); EveBox tails it and
+    # imports its events into SQLite.
+    # Without that input the viewer
+    # starts empty. SQLite mode is for
+    # lighter loads and does not
+    # support reporting (upstream
+    # README).
+    image: jasonish/evebox:0.32.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # WebUI and API on port 5636 inside
+    # the container at
+    # https://<NAS>:18532. EveBox
+    # serves HTTPS with a self-signed
+    # certificate generated into the
+    # app data folder on first start,
+    # so the browser will warn about
+    # the certificate; trusted LAN
+    # only, never expose it to the
+    # internet. No fixed default
+    # credentials are shipped: the
+    # wrapper below generates a random
+    # admin password on first start,
+    # creates the admin user with it
+    # and stores it in
+    # data/config/initial-
+    # credentials.txt in the app data
+    # folder (mode 600). Authentication
+    # is required; unauthenticated and
+    # wrong-password requests are
+    # rejected.
+    ports:
+      - "18532:5636"
+    # App data folder: evebox holds the
+    # SQLite event and configuration
+    # databases plus the self-signed
+    # TLS certificate and key
+    # (/var/lib/evebox), input holds
+    # the Suricata eve.json you supply
+    # (/input/eve.json) and config
+    # holds the generated initial
+    # credentials. Back the whole
+    # folder up; deleting it deletes
+    # the imported events,
+    # configuration, certificate and
+    # credentials in it. Anyone who
+    # can read the folder can read the
+    # events and the admin password.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data/evebox:/var/lib/evebox
+      - /Volume1/DockerAppData/__APP_ID__/data/input:/input
+      - /Volume1/DockerAppData/__APP_ID__/data/config:/data/config
+    # Configuration by environment
+    # only; no credentials are set
+    # here (the wrapper generates
+    # them). EVEBOX_DATA_DIRECTORY is
+    # the upstream image's own data
+    # directory setting and
+    # EVEBOX_HTTP_HOST binds all
+    # container interfaces (also the
+    # image default, needed for the
+    # published port).
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - no_proxy=127.0.0.1,localhost
+      - EVEBOX_DATA_DIRECTORY=/var/lib/evebox
+      - EVEBOX_HTTP_HOST=0.0.0.0
+    # user: "0:0" is DELIBERATE and a
+    # root exemption: the upstream
+    # image runs as root (no USER in
+    # the image), its data directory
+    # is root-owned and the image
+    # ships no privilege-drop tool
+    # (no setpriv, runuser or su), so
+    # there is no supported non-root
+    # shape. No privileged mode, host
+    # networking or device access is
+    # needed.
+    user: "0:0"
+    # Third-party connection
+    # disclosure: in this packaged
+    # SQLite mode EveBox makes no
+    # outbound connections of its own:
+    # no Elasticsearch is contacted,
+    # GeoIP is disabled with
+    # --disable-geoip (no GeoIP
+    # database is downloaded) and no
+    # update check is run. Events come
+    # only from the eve.json file you
+    # place in data/input. No
+    # analytics or telemetry. Privacy:
+    # imported Suricata events (IP
+    # addresses, alert signatures and
+    # related metadata), configuration,
+    # the TLS key and the generated
+    # admin password live in the app
+    # data folder on this NAS; anyone
+    # who can read that folder can
+    # read them, so keep the LAN
+    # trusted and back the folder up.
+    # This is disclosed in the .lang
+    # in all 26 languages.
+    # Entrypoint wrapper: creates the
+    # data, input and config
+    # directories, creates an empty
+    # /input/eve.json if none exists
+    # yet, and on first start (no
+    # credentials file) generates a
+    # random admin password, creates
+    # the admin user with the upstream
+    # "evebox config users add"
+    # command and stores the password
+    # in /data/config/initial-
+    # credentials.txt (mode 600),
+    # then execs the server with the
+    # SQLite datastore, GeoIP disabled
+    # and the eve.json input. Later
+    # starts reuse the credentials
+    # file and the existing databases;
+    # do not delete the credentials
+    # file alone, as the admin user
+    # already exists in the
+    # configuration database.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mkdir -p /var/lib/evebox /input /data/config
+        [ -e /input/eve.json ] || touch /input/eve.json
+        cred=/data/config/initial-credentials.txt
+        if [ ! -s "$cred" ]; then
+          pw=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          if [ -z "$pw" ]; then
+            echo "admin password generation failed; refusing to start" >&2
+            exit 1
+          fi
+          if ! /bin/evebox -D /var/lib/evebox config users add -u admin -p "$pw"; then
+            echo "admin user creation failed; refusing to start" >&2
+            exit 1
+          fi
+          printf 'USERNAME=admin\nPASSWORD=%s\n' "$pw" > "$cred"
+          chmod 600 "$cred"
+        fi
+        exec /bin/evebox server -D /var/lib/evebox --sqlite --disable-geoip --input /input/eve.json --host 0.0.0.0 --port 5636
+    # Healthcheck: curl (shipped in
+    # the image) GETs the public
+    # /api/version endpoint over the
+    # self-signed HTTPS on port 5636;
+    # proxy variables are unset first
+    # so the probe always goes
+    # directly to loopback.
+    # start_period covers first-start
+    # admin creation, certificate
+    # generation and eve.json import.
+    healthcheck:
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; curl -kfsS https://127.0.0.1:5636/api/version || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 18532
+    protocol: https
